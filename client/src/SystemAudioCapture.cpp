@@ -1,6 +1,7 @@
 #include "SystemAudioCapture.h"
 
 #include "Log.h"
+#include "MonotonicClock.h"
 
 #include <QElapsedTimer>
 
@@ -58,8 +59,11 @@ bool SystemAudioCapture::start(QString *error)
     attr.minreq = uint32_t(-1);
     attr.fragsize = pa_usec_to_bytes(20 * PA_USEC_PER_MSEC, &spec);
 
-    // @DEFAULT_MONITOR@ is the mix playing on the current output, not a microphone.
-    if (pa_stream_connect_record(m_stream, "@DEFAULT_MONITOR@", &attr, PA_STREAM_ADJUST_LATENCY) < 0) {
+    // Timing updates make pa_stream_get_latency() report how long ago these
+    // samples were heard. @DEFAULT_MONITOR@ is the mix playing on the output.
+    const auto flags = static_cast<pa_stream_flags_t>(PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE
+                                                       | PA_STREAM_INTERPOLATE_TIMING);
+    if (pa_stream_connect_record(m_stream, "@DEFAULT_MONITOR@", &attr, flags) < 0) {
         if (error)
             *error = QStringLiteral("Could not record the computer's audio output.");
         stop();
@@ -72,6 +76,7 @@ bool SystemAudioCapture::start(QString *error)
         return false;
     }
 
+    pa_stream_update_timing_info(m_stream, nullptr, nullptr);
     qCInfo(lcCast) << "Capturing system audio from" << pa_stream_get_device_name(m_stream);
     return true;
 }
@@ -93,6 +98,8 @@ void SystemAudioCapture::stop()
         m_loop = nullptr;
     }
     m_pending.clear();
+    m_unstamped.clear();
+    m_loggedLatency = false;
 }
 
 void SystemAudioCapture::pump()
@@ -109,12 +116,29 @@ void SystemAudioCapture::pump()
     }
 }
 
-QByteArray SystemAudioCapture::take()
+QList<SystemAudioCapture::SampleBlock> SystemAudioCapture::take()
 {
     pump();
-    QByteArray out;
+    QList<SampleBlock> out;
     out.swap(m_pending);
     return out;
+}
+
+bool SystemAudioCapture::heardEndUs(qint64 *endUs)
+{
+    pa_usec_t latency = 0;
+    int negative = 0;
+    if (!m_stream || pa_stream_get_latency(m_stream, &latency, &negative) < 0)
+        return false;
+    if (!m_loggedLatency) {
+        m_loggedLatency = true;
+        qCInfo(lcCast) << "System audio latency" << qint64(latency) << "us"
+                       << (negative ? "(samples not played yet)" : "(samples already played)");
+    }
+    const qint64 now = monotonicMicroseconds();
+    // A monitor stream can be negative: the samples just read are heard later.
+    *endUs = negative ? now + qint64(latency) : now - qint64(latency);
+    return true;
 }
 
 bool SystemAudioCapture::waitFor(int timeoutMs, bool (*ready)(SystemAudioCapture *))
@@ -155,15 +179,44 @@ bool SystemAudioCapture::streamReady(SystemAudioCapture *self)
 void SystemAudioCapture::onRead(pa_stream *stream, size_t, void *userdata)
 {
     auto *self = static_cast<SystemAudioCapture *>(userdata);
+    QList<QByteArray> pieces;
+    int total = 0;
     for (;;) {
         const void *data = nullptr;
         size_t nbytes = 0;
         if (pa_stream_peek(stream, &data, &nbytes) < 0 || nbytes == 0)
-            return;
+            break;
         if (data)
-            self->m_pending.append(static_cast<const char *>(data), int(nbytes));
+            pieces.append(QByteArray(static_cast<const char *>(data), int(nbytes)));
         else
-            self->m_pending.append(int(nbytes), '\0');
+            pieces.append(QByteArray(int(nbytes), '\0'));
+        total += int(nbytes);
         pa_stream_drop(stream);
+    }
+    if (total <= 0)
+        return;
+
+    qint64 heardEnd = 0;
+    if (!self->heardEndUs(&heardEnd)) {
+        for (const QByteArray &piece : pieces)
+            self->m_unstamped.append(piece);
+        return;
+    }
+    if (!self->m_unstamped.isEmpty()) {
+        total += self->m_unstamped.size();
+        pieces.prepend(self->m_unstamped);
+        self->m_unstamped.clear();
+    }
+
+    const int bytesPerSample = kChannels * 2;
+    const qint64 samples = bytesPerSample > 0 ? qint64(total) / bytesPerSample : 0;
+    qint64 cursor = heardEnd - samples * 1000000 / kSampleRate;
+    for (const QByteArray &piece : pieces) {
+        SampleBlock block;
+        block.pcm = piece;
+        block.startUs = cursor;
+        const int samples = bytesPerSample > 0 ? piece.size() / bytesPerSample : 0;
+        cursor += qint64(samples) * 1000000 / kSampleRate;
+        self->m_pending.append(block);
     }
 }

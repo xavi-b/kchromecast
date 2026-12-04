@@ -1,6 +1,7 @@
 #include "EncoderPipeline.h"
 
 #include "Log.h"
+#include "MonotonicClock.h"
 #include "SystemAudioCapture.h"
 
 #include <QFile>
@@ -12,6 +13,8 @@ extern "C" {
 }
 
 namespace {
+
+constexpr int kVideoTimescale = 90000;
 
 QSize evenSize(QSize input, int maxHeight)
 {
@@ -96,7 +99,10 @@ void EncoderPipeline::arm(int maxHeight, int fps, int bitrate)
     m_intervalMs = qMax(1, 1000 / m_fps);
     m_frameIndex = 0;
     m_lastVideoPts = -1;
-    m_syncOriginMs = -1;
+    m_lastAudioPts = -1;
+    m_syncOriginUs = -1;
+    m_encodingUs = -1;
+    m_pcmBlocks.clear();
     m_running = true;
     m_failed = false;
     m_readyEmitted = false;
@@ -104,12 +110,13 @@ void EncoderPipeline::arm(int maxHeight, int fps, int bitrate)
     m_nextDue = 0;
 }
 
-void EncoderPipeline::offerFrame(QImage image)
+void EncoderPipeline::offerFrame(QImage image, qint64 capturedUs)
 {
     bool poke = false;
     {
         QMutexLocker lock(&m_mutex);
         m_latest = std::move(image);
+        m_latestUs = capturedUs;
         m_haveFrame = true;
         poke = !m_pokeQueued;
         m_pokeQueued = true;
@@ -133,14 +140,15 @@ void EncoderPipeline::stop()
         QMutexLocker lock(&m_mutex);
         m_haveFrame = false;
         m_latest = {};
+        m_latestUs = -1;
     }
     closeCodec();
 }
 
-QImage EncoderPipeline::takeLatest()
+EncoderPipeline::CapturedImage EncoderPipeline::takeLatest()
 {
     QMutexLocker lock(&m_mutex);
-    return m_latest;
+    return {m_latest, m_latestUs};
 }
 
 void EncoderPipeline::schedule()
@@ -154,9 +162,9 @@ void EncoderPipeline::schedule()
         m_scheduled = false;
         if (!m_running)
             return;
-        const QImage image = takeLatest();
-        if (!image.isNull())
-            encode(image);
+        const CapturedImage pending = takeLatest();
+        if (!pending.image.isNull())
+            encode(pending.image, pending.capturedUs);
         if (m_running && m_opened)
             drainAudio();
         if (!m_running)
@@ -169,19 +177,25 @@ void EncoderPipeline::schedule()
     });
 }
 
-bool EncoderPipeline::encode(const QImage &source)
+bool EncoderPipeline::encode(const QImage &source, qint64 capturedUs)
 {
     QImage image = source;
     if (image.format() != QImage::Format_ARGB32)
         image = image.convertToFormat(QImage::Format_ARGB32);
     if (image.isNull())
         return false;
+    m_encodingUs = capturedUs;
     if (!m_opened && !open(image))
         return false;
     if (image.width() != m_srcWidth || image.height() != m_srcHeight) {
         fail(tr("The captured screen changed size."));
         return false;
     }
+    const qint64 pts = videoPts(capturedUs);
+    // The screen still shows this picture. Sending it again would move the
+    // video clock without a new capture time.
+    if (m_lastVideoPts >= 0 && pts <= m_lastVideoPts)
+        return true;
     if (av_frame_make_writable(m_frame) < 0) {
         fail(tr("Could not lock a video frame."));
         return false;
@@ -190,11 +204,8 @@ bool EncoderPipeline::encode(const QImage &source)
     const uint8_t *srcSlices[] = {image.constBits(), nullptr, nullptr, nullptr};
     const int srcStride[] = {int(image.bytesPerLine()), 0, 0, 0};
     sws_scale(m_sws, srcSlices, srcStride, 0, image.height(), m_frame->data, m_frame->linesize);
-    const qint64 elapsedMs = m_syncOriginMs < 0 ? 0 : m_clock.elapsed() - m_syncOriginMs;
-    qint64 pts = elapsedMs * m_fps / 1000;
-    if (pts < m_lastVideoPts + 1)
-        pts = m_lastVideoPts + 1;
     m_frame->pts = pts;
+    m_frame->duration = kVideoTimescale / m_fps;
     m_lastVideoPts = pts;
 
     int rc = avcodec_send_frame(m_codec, m_frame);
@@ -216,8 +227,7 @@ bool EncoderPipeline::encode(const QImage &source)
             return false;
         }
         const bool keyframe = packet->flags & AV_PKT_FLAG_KEY;
-        if (packet->duration <= 0)
-            packet->duration = 1;
+        packet->duration = kVideoTimescale / m_fps;
         const bool wrote = writeMuxPacket(packet, m_codec->time_base, m_stream, keyframe);
         av_packet_free(&packet);
         if (!wrote)
@@ -228,6 +238,16 @@ bool EncoderPipeline::encode(const QImage &source)
     if (m_running && m_opened)
         drainAudio();
     return m_running;
+}
+
+qint64 EncoderPipeline::videoPts(qint64 capturedUs) const
+{
+    if (capturedUs < 0 || m_syncOriginUs < 0)
+        return m_frameIndex * kVideoTimescale / qMax(1, m_fps);
+    const qint64 relUs = capturedUs - m_syncOriginUs;
+    if (relUs <= 0)
+        return 0;
+    return relUs * kVideoTimescale / 1000000;
 }
 
 bool EncoderPipeline::open(const QImage &image)
@@ -247,7 +267,7 @@ bool EncoderPipeline::open(const QImage &image)
     m_codec->width = size.width();
     m_codec->height = size.height();
     m_codec->pix_fmt = AV_PIX_FMT_YUV420P;
-    m_codec->time_base = AVRational{1, m_fps};
+    m_codec->time_base = AVRational{1, kVideoTimescale};
     m_codec->framerate = AVRational{m_fps, 1};
     m_codec->bit_rate = m_bitrate;
     m_codec->rc_max_rate = m_bitrate;
@@ -326,7 +346,9 @@ bool EncoderPipeline::open(const QImage &image)
     m_srcHeight = image.height();
 
     const bool audio = openAudio();
-    m_syncOriginMs = m_clock.elapsed();
+    // The first picture's capture time is zero on the stream clock. Audio
+    // captured before that picture is dropped, so both tracks share it.
+    m_syncOriginUs = m_encodingUs >= 0 ? m_encodingUs : monotonicMicroseconds();
     rc = avformat_write_header(m_fmt, nullptr);
     if (rc < 0) {
         fail(tr("Could not write the stream header: %1").arg(avError(rc)));
@@ -435,8 +457,8 @@ bool EncoderPipeline::openAudio()
     avcodec_parameters_from_context(m_audioStream->codecpar, m_audioCodec);
     m_audioCapture = std::move(capture);
     m_audioCapture->take();
-    m_pcm.clear();
-    m_audioPts = 0;
+    m_pcmBlocks.clear();
+    m_lastAudioPts = -1;
     return true;
 }
 
@@ -444,33 +466,84 @@ void EncoderPipeline::drainAudio()
 {
     if (!m_audioCapture || !m_audioCodec || !m_opened)
         return;
-    m_pcm.append(m_audioCapture->take());
-    const int bytesPerFrame = m_audioCodec->frame_size * SystemAudioCapture::kChannels * 2;
+    const int bytesPerSample = SystemAudioCapture::kChannels * 2;
+    const int bytesPerFrame = m_audioCodec->frame_size * bytesPerSample;
     if (bytesPerFrame <= 0)
         return;
+    for (const auto &block : m_audioCapture->take())
+        queuePcm(block.pcm, block.startUs);
+
     constexpr int kMaxBytes = SystemAudioCapture::kSampleRate * SystemAudioCapture::kChannels;
-    if (m_pcm.size() > kMaxBytes) {
-        int drop = m_pcm.size() - kMaxBytes;
-        drop -= drop % (SystemAudioCapture::kChannels * 2);
-        if (drop > 0) {
-            m_pcm.remove(0, drop);
-            m_audioPts += drop / (SystemAudioCapture::kChannels * 2);
-        }
+    int total = 0;
+    for (const PcmBlock &block : m_pcmBlocks)
+        total += block.pcm.size();
+    while (total > kMaxBytes && !m_pcmBlocks.isEmpty()) {
+        PcmBlock &front = m_pcmBlocks.first();
+        int drop = int(qMin(front.pcm.size(), qsizetype(total - kMaxBytes)));
+        drop -= drop % bytesPerSample;
+        if (drop <= 0)
+            break;
+        front.pcm.remove(0, drop);
+        front.startUs += qint64(drop / bytesPerSample) * 1000000 / SystemAudioCapture::kSampleRate;
+        total -= drop;
+        if (front.pcm.isEmpty())
+            m_pcmBlocks.removeFirst();
     }
-    while (m_pcm.size() >= bytesPerFrame && m_running) {
-        if (!encodeAudioFrame(m_pcm.constData(), bytesPerFrame)) {
+
+    while (!m_pcmBlocks.isEmpty() && m_running) {
+        PcmBlock &front = m_pcmBlocks.first();
+        if (front.pcm.size() < bytesPerFrame) {
+            // A later block is a gap, so this tail cannot fill a frame on this timeline.
+            if (m_pcmBlocks.size() == 1)
+                break;
+            m_pcmBlocks.removeFirst();
+            continue;
+        }
+        const qint64 startUs = front.startUs;
+        if (!encodeAudioFrame(front.pcm.constData(), startUs)) {
             qCWarning(lcCast) << "System audio encoding stopped";
             if (m_audioCapture)
                 m_audioCapture->stop();
             m_audioCapture.reset();
-            m_pcm.clear();
+            m_pcmBlocks.clear();
             return;
         }
-        m_pcm.remove(0, bytesPerFrame);
+        front.pcm.remove(0, bytesPerFrame);
+        front.startUs += qint64(m_audioCodec->frame_size) * 1000000 / SystemAudioCapture::kSampleRate;
+        if (front.pcm.isEmpty())
+            m_pcmBlocks.removeFirst();
     }
 }
 
-bool EncoderPipeline::encodeAudioFrame(const char *pcm, int)
+void EncoderPipeline::queuePcm(QByteArray pcm, qint64 startUs)
+{
+    const int bytesPerSample = SystemAudioCapture::kChannels * 2;
+    if (pcm.size() < bytesPerSample)
+        return;
+    pcm.truncate(pcm.size() - pcm.size() % bytesPerSample);
+    if (m_syncOriginUs >= 0 && startUs < m_syncOriginUs) {
+        const qint64 lateUs = m_syncOriginUs - startUs;
+        const int skipSamples = int((lateUs * SystemAudioCapture::kSampleRate) / 1000000);
+        const int skipBytes = skipSamples * bytesPerSample;
+        if (skipBytes >= pcm.size())
+            return;
+        pcm.remove(0, skipBytes);
+        startUs += qint64(skipSamples) * 1000000 / SystemAudioCapture::kSampleRate;
+    }
+    if (!m_pcmBlocks.isEmpty()) {
+        PcmBlock &last = m_pcmBlocks.last();
+        const qint64 samples = last.pcm.size() / bytesPerSample;
+        const qint64 expectedUs = last.startUs + samples * 1000000 / SystemAudioCapture::kSampleRate;
+        // Latency reports jitter by a few milliseconds. The samples themselves stay contiguous.
+        if (qAbs(startUs - expectedUs) <= 50000) {
+            last.pcm.append(pcm);
+            return;
+        }
+    }
+    m_pcmBlocks.append(PcmBlock{std::move(pcm), startUs});
+}
+
+bool EncoderPipeline::encodeAudioFrame(const char *pcm, qint64 startUs)
 {
     if (av_frame_make_writable(m_audioFrame) < 0)
         return false;
@@ -478,8 +551,13 @@ bool EncoderPipeline::encodeAudioFrame(const char *pcm, int)
     const int converted = swr_convert(m_swr, m_audioFrame->data, m_audioFrame->nb_samples, source, m_audioFrame->nb_samples);
     if (converted < 0)
         return false;
-    m_audioFrame->pts = m_audioPts;
-    m_audioPts += m_audioFrame->nb_samples;
+    qint64 pts = 0;
+    if (m_syncOriginUs >= 0 && startUs > m_syncOriginUs)
+        pts = (startUs - m_syncOriginUs) * SystemAudioCapture::kSampleRate / 1000000;
+    if (m_lastAudioPts >= 0 && pts <= m_lastAudioPts)
+        pts = m_lastAudioPts + 1;
+    m_audioFrame->pts = pts;
+    m_lastAudioPts = pts;
 
     int rc = avcodec_send_frame(m_audioCodec, m_audioFrame);
     if (rc < 0) {
@@ -498,11 +576,12 @@ bool EncoderPipeline::encodeAudioFrame(const char *pcm, int)
             qCWarning(lcCast) << "Could not read encoded audio:" << avError(rc);
             return false;
         }
-        // Priming samples are stamped before zero. Move them onto the same
-        // timeline as the picture without letting the muxer shift both streams.
-        const int64_t delay = m_audioCodec->initial_padding > 0 ? m_audioCodec->initial_padding : 0;
+        // The encoder moves the timestamp back by its own priming delay.
+        // Adding that figure back keeps the packet at the time the samples were heard.
+        const int64_t priming = m_audioCodec->initial_padding > 0 ? m_audioCodec->initial_padding : 0;
+        const int64_t delay = priming;
         if (packet->pts == AV_NOPTS_VALUE)
-            packet->pts = 0;
+            packet->pts = delay;
         else
             packet->pts += delay;
         if (packet->dts == AV_NOPTS_VALUE)
@@ -561,10 +640,11 @@ void EncoderPipeline::closeCodec()
         sws_freeContext(m_sws);
         m_sws = nullptr;
     }
-    m_pcm.clear();
-    m_audioPts = 0;
+    m_pcmBlocks.clear();
+    m_lastAudioPts = -1;
     m_lastVideoPts = -1;
-    m_syncOriginMs = -1;
+    m_syncOriginUs = -1;
+    m_encodingUs = -1;
     m_audioCapture.reset();
     if (m_fmt) {
         m_fmt->pb = nullptr;

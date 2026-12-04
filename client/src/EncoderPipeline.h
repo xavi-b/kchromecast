@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QList>
 #include <QMutex>
 #include <QObject>
 #include <QSize>
@@ -30,7 +31,7 @@ public:
     static bool writeTestFile(const QString &path, QString *error);
 
     void arm(int maxHeight, int fps, int bitrate);
-    void offerFrame(QImage image);
+    void offerFrame(QImage image, qint64 capturedUs);
     void stop();
 
 signals:
@@ -41,14 +42,25 @@ signals:
     void failed(const QString &message);
 
 private:
+    struct CapturedImage {
+        QImage image;
+        qint64 capturedUs = -1;
+    };
+    struct PcmBlock {
+        QByteArray pcm;
+        qint64 startUs = 0;
+    };
+
     static int writeAvio(void *opaque, const uint8_t *buf, int bufSize);
-    QImage takeLatest();
+    CapturedImage takeLatest();
     void schedule();
-    bool encode(const QImage &image);
+    bool encode(const QImage &image, qint64 capturedUs = -1);
+    qint64 videoPts(qint64 capturedUs) const;
     bool open(const QImage &image);
     bool openAudio();
     void drainAudio();
-    bool encodeAudioFrame(const char *pcm, int bytes);
+    void queuePcm(QByteArray pcm, qint64 startUs);
+    bool encodeAudioFrame(const char *pcm, qint64 startUs);
     bool writeMuxPacket(AVPacket *packet, AVRational sourceTimeBase, AVStream *stream, bool keyframe);
     void closeCodec();
     void fail(const QString &message);
@@ -58,6 +70,7 @@ private:
 
     QMutex m_mutex;
     QImage m_latest;
+    qint64 m_latestUs = -1;
     bool m_haveFrame = false;
     bool m_pokeQueued = false;
     bool m_running = false;
@@ -72,7 +85,9 @@ private:
     int m_intervalMs = 33;
     qint64 m_frameIndex = 0;
     qint64 m_lastVideoPts = -1;
-    qint64 m_syncOriginMs = -1;
+    qint64 m_lastAudioPts = -1;
+    qint64 m_syncOriginUs = -1;
+    qint64 m_encodingUs = -1;
     qint64 m_nextDue = 0;
     QElapsedTimer m_clock;
 
@@ -91,6 +106,5 @@ private:
     AVFrame *m_frame = nullptr;
     SwsContext *m_sws = nullptr;
     std::unique_ptr<SystemAudioCapture> m_audioCapture;
-    QByteArray m_pcm;
-    qint64 m_audioPts = 0;
+    QList<PcmBlock> m_pcmBlocks;
 };

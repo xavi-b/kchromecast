@@ -89,6 +89,8 @@ private:
     void fail(const QString &message);
     QString castingStatus() const;
     Quality currentQuality() const;
+    qint64 frameCapturedUs(const QVideoFrame &frame);
+    void resetFrameClock();
 
     TvStreamClient *m_client = nullptr;
     QScreenCapture *m_capture = nullptr;
@@ -106,4 +108,8 @@ private:
     QString m_host;
     QStringList m_screenLabels;
     bool m_systemAudio = false;
+    bool m_loggedFrameClock = false;
+    int m_frameScale = 0;
+    qint64 m_frameClockOrigin = -1;
+    qint64 m_frameMonoOrigin = -1;
 };

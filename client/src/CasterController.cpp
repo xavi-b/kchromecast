@@ -1,6 +1,8 @@
 #include "CasterController.h"
 
 #include "EncoderPipeline.h"
+#include "Log.h"
+#include "MonotonicClock.h"
 #include "TvStreamClient.h"
 
 #include <QGuiApplication>
@@ -155,6 +157,7 @@ void CasterController::startCast()
     if (!canCast())
         return;
     m_systemAudio = false;
+    resetFrameClock();
     setPhase(Phase::WaitingForShare);
     setStatus(tr("Connecting to %1…").arg(deviceName()));
     m_client->start(m_host, m_port);
@@ -168,6 +171,7 @@ void CasterController::stopCast()
     if (m_phase == Phase::Idle && !m_capture->isActive())
         return;
     const bool wasCasting = m_phase != Phase::Idle;
+    resetFrameClock();
     setPhase(Phase::Idle);
     m_capture->stop();
     QMetaObject::invokeMethod(m_pipeline, [this] { m_pipeline->stop(); }, Qt::BlockingQueuedConnection);
@@ -245,7 +249,58 @@ void CasterController::onFrame(const QVideoFrame &frame)
         return;
     if (image.format() != QImage::Format_ARGB32)
         image = image.convertToFormat(QImage::Format_ARGB32);
-    m_pipeline->offerFrame(std::move(image));
+    m_pipeline->offerFrame(std::move(image), frameCapturedUs(frame));
+}
+
+qint64 CasterController::frameCapturedUs(const QVideoFrame &frame)
+{
+    const qint64 now = monotonicMicroseconds();
+    const qint64 start = frame.startTime();
+    if (!m_loggedFrameClock) {
+        m_loggedFrameClock = true;
+        qCInfo(lcCast) << "First screen frame startTime" << start;
+    }
+    if (start < 0)
+        return now;
+    // PipeWire's clock is CLOCK_MONOTONIC. Use it when Qt already stored it.
+    if (qAbs(start - now) < 5000000)
+        return start;
+    if (qAbs(start / 1000 - now) < 5000000)
+        return start / 1000;
+
+    // A private media clock. Lock the unit from the first real frame step,
+    // and keep arrival time until that step is visible.
+    if (m_frameScale == 0) {
+        if (m_frameClockOrigin < 0) {
+            m_frameClockOrigin = start;
+            m_frameMonoOrigin = now;
+            return now;
+        }
+        const qint64 step = start - m_frameClockOrigin;
+        if (step > 1000 && step < 100000) {
+            m_frameScale = 1;
+            qCInfo(lcCast) << "Screen time is a private microsecond clock";
+        } else if (step > 1000000 && step < 100000000) {
+            m_frameScale = 2;
+            qCInfo(lcCast) << "Screen time is a private nanosecond clock";
+        } else {
+            m_frameClockOrigin = start;
+            m_frameMonoOrigin = now;
+            return now;
+        }
+    }
+    qint64 delta = start - m_frameClockOrigin;
+    if (m_frameScale == 2)
+        delta /= 1000;
+    return m_frameMonoOrigin + delta;
+}
+
+void CasterController::resetFrameClock()
+{
+    m_loggedFrameClock = false;
+    m_frameScale = 0;
+    m_frameClockOrigin = -1;
+    m_frameMonoOrigin = -1;
 }
 
 void CasterController::fail(const QString &message)
