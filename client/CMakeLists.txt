@@ -35,6 +35,12 @@ qt_add_executable(kchromecast
     src/SystemAudioCapture.cpp
 )
 
+qt_add_resources(kchromecast "kchromecast_icons"
+    PREFIX "/kchromecast"
+    FILES
+        icons/kchromecast.png
+)
+
 set_source_files_properties(KChromecast/TypeScale.qml PROPERTIES
     QT_QML_SINGLETON_TYPE TRUE
 )

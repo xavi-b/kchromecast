@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQuickStyle>
 
@@ -26,6 +27,7 @@ int main(int argc, char *argv[])
     app.setApplicationName(QStringLiteral("kchromecast"));
     app.setOrganizationName(QStringLiteral("kchromecast"));
     app.setApplicationDisplayName(QObject::tr("KChromecast"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/kchromecast/icons/kchromecast.png")));
 
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE"))
         QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
