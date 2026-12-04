@@ -1,0 +1,8 @@
+build/
+CMakeLists.txt.user
+*.user
+compile_commands.json
+tv/.gradle/
+tv/build/
+tv/app/build/
+tv/local.properties
